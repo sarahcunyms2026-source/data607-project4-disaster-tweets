@@ -1,0 +1,612 @@
+---
+title: 'Project 4: Document Classification — Disaster Tweets'
+author: "Sarah Abdelrahman"
+date: "`r Sys.Date()`"
+output:
+  pdf_document:
+    toc: true
+  html_document:
+    toc: true
+    toc_float: true
+    code_folding: show
+    theme: flatly
+subtitle: DATA 607, CUNY SPS, Fall 2026
+---
+
+```{r setup, include = FALSE}
+knitr::opts_chunk$set(echo = TRUE, message = FALSE, warning = FALSE,
+                      fig.width = 8, fig.height = 4.5)
+```
+
+# 1. Introduction
+
+The assignment asks for a classifier that learns from documents that are already
+labeled (the **training** set) and then predicts the class of documents it has not
+seen (the **test** set). The usual example is spam vs. ham email.
+
+I used a related problem that connects to my GIS background: **is a tweet about a
+real disaster or not?** During a disaster, emergency teams and crisis-mapping
+volunteers have to find the useful messages among thousands of irrelevant ones. That
+is hard because disaster words are often used casually ("this song is *fire*", "my
+inbox *exploded*").
+
+The data is the *Natural Language Processing with Disaster Tweets* dataset from
+Kaggle. It has about 7,600 hand-labeled tweets:
+
+| column     | meaning                                                  |
+|------------|----------------------------------------------------------|
+| `id`       | tweet id                                                 |
+| `keyword`  | a disaster keyword from the tweet (may be blank)         |
+| `location` | the location the **user typed** in their profile (may be blank) |
+| `text`     | the tweet                                                |
+| `target`   | **1 = real disaster, 0 = not a disaster** (our label)    |
+
+Plan:
+
+1. Load and inspect the data
+2. Clean the tweet text
+3. Split into training (80%) and test (20%) sets
+4. Build a document-term matrix from the training vocabulary only
+5. Train two models: **Naive Bayes** and **lasso logistic regression**
+6. Evaluate both on the test set
+7. **GIS extension:** geocode the user locations and map the tweets the model flagged
+   as disasters
+
+# 2. Packages
+
+```{r packages}
+library(tidyverse)    # dplyr, readr, stringr, ggplot2
+library(tidytext)     # word-level exploration
+library(tm)           # corpus cleaning + document-term matrix
+library(SnowballC)    # stemming
+library(e1071)        # Naive Bayes
+library(glmnet)       # lasso logistic regression
+library(Matrix)       # sparse matrices for glmnet
+library(tidygeocoder) # geocoding (OpenStreetMap / Nominatim)
+library(leaflet)      # interactive map
+library(leaflet.extras) # heatmap + fullscreen control
+library(htmltools)    # safe HTML in map popups
+
+set.seed(607)
+```
+
+# 3. Load the data
+
+Kaggle requires a login to download the data, so the code reads a public copy of the
+same `train.csv` hosted on Hugging Face. No login is needed, so the file knits on any
+computer. If there is a local `train.csv` in the same folder as this file, the code uses
+that instead.
+
+```{r load}
+# Public copy of Kaggle's train.csv on Hugging Face (no login needed)
+data_url <- "https://huggingface.co/datasets/VuduVations/disaster_tweets/resolve/main/data/train.csv"
+
+data_path <- if (file.exists("train.csv")) "train.csv" else data_url
+
+if (data_path == data_url && grepl("<your-username>", data_url, fixed = TRUE)) {
+  stop("train.csv was not found next to this Rmd, and data_url is still the placeholder. ",
+       "Put train.csv in the same folder as this file, or paste your raw GitHub link into data_url.")
+}
+
+tweets_raw <- read_csv(data_path, show_col_types = FALSE)
+
+glimpse(tweets_raw)
+```
+
+## 3.1 Duplicates and conflicting labels
+
+Some tweets show up more than once (retweets and copy-pastes). Sometimes the same
+text even has **different labels**. I keep one copy of each text and drop the texts
+whose labels disagree, because we can't know which label is right.
+
+```{r dedupe}
+conflicts <- tweets_raw |>
+  group_by(text) |>
+  summarise(n_labels = n_distinct(target), .groups = "drop") |>
+  filter(n_labels > 1)
+
+tweets <- tweets_raw |>
+  anti_join(conflicts, by = "text") |>
+  distinct(text, .keep_all = TRUE) |>
+  mutate(label = factor(target, levels = c(0, 1),
+                        labels = c("not disaster", "disaster")))
+
+tibble(
+  step = c("raw rows", "texts with conflicting labels", "rows after cleaning"),
+  n    = c(nrow(tweets_raw), nrow(conflicts), nrow(tweets))
+)
+```
+
+## 3.2 Class balance
+
+```{r balance}
+tweets |>
+  count(label) |>
+  mutate(share = scales::percent(n / sum(n), accuracy = 0.1)) |>
+  ggplot(aes(label, n, fill = label)) +
+  geom_col(show.legend = FALSE) +
+  geom_text(aes(label = share), vjust = -0.4) +
+  scale_fill_manual(values = c("grey60", "firebrick")) +
+  labs(title = "Class balance", x = NULL, y = "Number of tweets")
+```
+
+The classes are a bit unbalanced: there are more non-disaster tweets. A model that
+always says "not disaster" would already get about
+`r scales::percent(mean(tweets$target == 0), accuracy = 1)` accuracy. That is the
+**baseline** both models have to beat.
+
+# 4. Text cleaning
+
+Tweets are messy, so I clean them before building the vocabulary:
+
+* remove URLs, `@mentions` and HTML entities such as `&amp;`
+* keep the text of hashtags (`#earthquake` becomes `earthquake`)
+* remove non-ASCII characters (emojis, broken characters)
+* lowercase, remove stop words, punctuation and numbers
+* **stemming**: `flooding`, `flooded` and `floods` all become `flood`
+
+```{r clean-function}
+pre_clean <- function(x) {
+  x |>
+    str_replace_all("https?://\\S+", " ") |>        # URLs
+    str_replace_all("@\\w+", " ") |>                # mentions
+    str_replace_all("&amp;", " and ") |>
+    str_replace_all("&\\w+;", " ") |>               # other HTML entities
+    str_replace_all("#", " ") |>                    # keep hashtag words
+    iconv(from = "UTF-8", to = "ASCII", sub = " ") |>
+    str_to_lower()
+}
+
+tweets <- tweets |> mutate(clean_text = pre_clean(text))
+
+tweets |> select(text, clean_text) |> slice_sample(n = 5) |> knitr::kable()
+```
+
+## 4.1 What words separate the two classes?
+
+```{r top-words, fig.height = 5}
+tweets |>
+  unnest_tokens(word, clean_text) |>
+  anti_join(stop_words, by = "word") |>
+  filter(str_detect(word, "^[a-z]+$"), nchar(word) > 2) |>
+  count(label, word, sort = TRUE) |>
+  group_by(label) |>
+  slice_max(n, n = 15, with_ties = FALSE) |>
+  ungroup() |>
+  ggplot(aes(n, reorder_within(word, n, label), fill = label)) +
+  geom_col(show.legend = FALSE) +
+  scale_y_reordered() +
+  scale_fill_manual(values = c("grey60", "firebrick")) +
+  facet_wrap(~ label, scales = "free") +
+  labs(title = "Most common words in each class", x = "count", y = NULL)
+```
+
+The disaster tweets use words like *fire*, *news*, *killed* and *california*. The other
+tweets use more casual, everyday words. The two lists overlap a little, which is why
+this problem is harder than it looks.
+
+# 5. Training and test sets
+
+I hold back a **stratified 20%** of the tweets as the test set. The models never see
+these tweets during training, so the test set acts like brand-new documents.
+
+```{r split}
+tweets <- tweets |> mutate(row_id = row_number())
+
+train_ids <- tweets |>
+  group_by(target) |>
+  slice_sample(prop = 0.8) |>
+  pull(row_id)
+
+train <- tweets |> filter(row_id %in% train_ids)
+test  <- tweets |> filter(!row_id %in% train_ids)
+
+bind_rows(train = count(train, label), test = count(test, label), .id = "set") |>
+  pivot_wider(names_from = label, values_from = n)
+```
+
+# 6. Document-term matrix
+
+A **document-term matrix (DTM)** has one row per tweet and one column per word
+(stem). It's how text becomes numbers that a model can use.
+
+The vocabulary comes **only from the training tweets**. The test DTM uses the same
+columns, so no information from the test set leaks into training.
+
+```{r dtm}
+make_corpus <- function(text) {
+  VCorpus(VectorSource(text)) |>
+    tm_map(removeWords, stopwords("en")) |>
+    tm_map(removePunctuation) |>
+    tm_map(removeNumbers) |>
+    tm_map(stemDocument) |>
+    tm_map(stripWhitespace)
+}
+
+train_dtm <- DocumentTermMatrix(make_corpus(train$clean_text)) |>
+  removeSparseTerms(0.999)           # drop words used in < 0.1% of tweets
+
+vocab <- Terms(train_dtm)
+
+test_dtm <- DocumentTermMatrix(make_corpus(test$clean_text),
+                               control = list(dictionary = vocab))
+
+# make sure the test columns are in exactly the same order as training
+test_dtm <- test_dtm[, vocab]
+
+cat("Vocabulary size:", length(vocab), "terms\n")
+cat("Training DTM:", paste(dim(train_dtm), collapse = " x "), "\n")
+cat("Test DTM:    ", paste(dim(test_dtm),  collapse = " x "), "\n")
+```
+
+I use **presence/absence** (does the word appear in the tweet or not) instead of
+counts. Tweets are short, so a word rarely appears twice.
+
+```{r features}
+# sparse 0/1 matrix for glmnet
+to_sparse_binary <- function(dtm) {
+  m <- sparseMatrix(i = dtm$i, j = dtm$j, x = 1,
+                    dims = dim(dtm), dimnames = dimnames(dtm))
+  m@x[] <- 1
+  m
+}
+
+# "Yes"/"No" factors for Naive Bayes
+to_yes_no <- function(sparse_m) {
+  df <- as.data.frame(as.matrix(sparse_m > 0))
+  df[] <- lapply(df, function(col) factor(ifelse(col, "Yes", "No"),
+                                          levels = c("No", "Yes")))
+  df
+}
+
+x_train <- to_sparse_binary(train_dtm)
+x_test  <- to_sparse_binary(test_dtm)
+
+y_train <- factor(train$target, levels = c(0, 1))
+y_test  <- factor(test$target,  levels = c(0, 1))
+```
+
+# 7. Model 1: Naive Bayes
+
+Naive Bayes is the classic spam filter. For every word it learns how likely the word
+is in each class, then multiplies those probabilities for a new tweet. It's "naive"
+because it treats the words as independent of each other. **Laplace smoothing**
+(`laplace = 1`) stops a word the model has never seen in one class from setting that
+class's probability to zero.
+
+```{r naive-bayes}
+nb_model <- naiveBayes(x = to_yes_no(x_train), y = y_train, laplace = 1)
+
+nb_pred <- predict(nb_model, to_yes_no(x_test))
+```
+
+# 8. Model 2: Lasso logistic regression
+
+Logistic regression gives every word a weight. The **lasso** penalty pushes the
+weights of unhelpful words to exactly zero, so the model also picks the most useful
+words for us. I chose the penalty strength (`lambda`) with 10-fold
+cross-validation on the training set.
+
+```{r lasso}
+lasso_cv <- cv.glmnet(x_train, y_train, family = "binomial",
+                      alpha = 1, nfolds = 10, type.measure = "class")
+
+lasso_prob <- predict(lasso_cv, x_test, s = "lambda.min", type = "response")[, 1]
+lasso_pred <- factor(as.integer(lasso_prob > 0.5), levels = c(0, 1))
+
+plot(lasso_cv)
+```
+
+## 8.1 Which words drive the predictions?
+
+```{r lasso-coefs, fig.height = 5.5}
+coefs <- coef(lasso_cv, s = "lambda.min")
+coef_tbl <- tibble(term = rownames(coefs), weight = as.numeric(coefs)) |>
+  filter(term != "(Intercept)", weight != 0)
+
+coef_tbl |>
+  mutate(direction = if_else(weight > 0, "points to disaster", "points to not disaster")) |>
+  group_by(direction) |>
+  slice_max(abs(weight), n = 12, with_ties = FALSE) |>
+  ungroup() |>
+  ggplot(aes(weight, reorder(term, weight), fill = direction)) +
+  geom_col() +
+  scale_fill_manual(values = c("firebrick", "grey60")) +
+  labs(title = "Strongest lasso weights (word stems)",
+       x = "weight (log-odds)", y = NULL, fill = NULL)
+```
+
+The lasso kept `r nrow(coef_tbl)` of the `r length(vocab)` terms and set the rest to
+zero.
+
+# 9. Evaluation on the test set
+
+Accuracy alone can be misleading here, so I also report:
+
+* **Precision**: of the tweets flagged as disasters, how many really were?
+  Low precision means emergency teams waste time on false alarms.
+* **Recall**: of the real disaster tweets, how many did we catch?
+  Low recall means real emergencies get missed.
+* **F1**: a single score that balances precision and recall.
+
+```{r metrics}
+evaluate <- function(truth, pred, model) {
+  truth <- as.integer(as.character(truth))
+  pred  <- as.integer(as.character(pred))
+  tp <- sum(pred == 1 & truth == 1); fp <- sum(pred == 1 & truth == 0)
+  fn <- sum(pred == 0 & truth == 1); tn <- sum(pred == 0 & truth == 0)
+  precision <- tp / (tp + fp)
+  recall    <- tp / (tp + fn)
+  tibble(model,
+         accuracy  = (tp + tn) / length(truth),
+         precision = precision,
+         recall    = recall,
+         f1        = 2 * precision * recall / (precision + recall))
+}
+
+baseline_pred <- factor(rep(0, nrow(test)), levels = c(0, 1))
+
+results <- bind_rows(
+  evaluate(y_test, baseline_pred, "Baseline (always 'not disaster')"),
+  evaluate(y_test, nb_pred,       "Naive Bayes"),
+  evaluate(y_test, lasso_pred,    "Lasso logistic regression")
+)
+
+results |>
+  mutate(across(where(is.numeric), ~ round(.x, 3))) |>
+  knitr::kable()
+```
+
+The baseline has `NaN` precision because it never predicts a disaster.
+
+## 9.1 Confusion matrices
+
+```{r confusion}
+conf <- bind_rows(
+  as_tibble(table(actual = y_test, predicted = nb_pred))    |> mutate(model = "Naive Bayes"),
+  as_tibble(table(actual = y_test, predicted = lasso_pred)) |> mutate(model = "Lasso")
+) |>
+  mutate(across(c(actual, predicted),
+                ~ factor(.x, levels = c(0, 1), labels = c("not disaster", "disaster"))))
+
+ggplot(conf, aes(predicted, actual, fill = n)) +
+  geom_tile(color = "white") +
+  geom_text(aes(label = n), size = 5) +
+  scale_fill_gradient(low = "white", high = "firebrick") +
+  facet_wrap(~ model) +
+  labs(title = "Confusion matrices (test set)", x = "Predicted", y = "Actual") +
+  theme_minimal()
+```
+
+```{r best-model, include = FALSE}
+best_name <- results |> filter(!str_detect(model, "Baseline")) |> slice_max(f1, n = 1, with_ties = FALSE) |> pull(model)
+best_pred <- if (best_name == "Naive Bayes") nb_pred else lasso_pred
+```
+
+## 9.2 Where does the model get it wrong?
+
+Some mistakes made by the model with the best F1 score (**`r best_name`**):
+
+```{r errors}
+test_results <- test |> mutate(pred = as.integer(as.character(best_pred)))
+
+bind_rows(
+  test_results |> filter(pred == 1, target == 0) |> slice_sample(n = 5) |>
+    mutate(error = "False alarm (predicted disaster)"),
+  test_results |> filter(pred == 0, target == 1) |> slice_sample(n = 5) |>
+    mutate(error = "Missed disaster")
+) |>
+  select(error, text) |>
+  knitr::kable()
+```
+
+The false alarms often use disaster words as metaphors or jokes. The missed disasters
+often describe real events in plain or indirect words. A bag-of-words model can't
+read context, so both kinds of mistakes are expected.
+
+# 10. GIS extension: mapping the flagged tweets
+
+Where do the tweets the model flags as disasters come from? The `location` column is
+**free text the user typed into their profile**, so it's very messy: "NYC",
+"New York, NY", "Earth", "somewhere over the rainbow". To put the tweets on a map I:
+
+1. drop blank, joke and too-vague locations
+2. **geocode** each unique location string with OpenStreetMap's Nominatim service
+   (through `tidygeocoder`)
+3. map the test tweets the model predicted as disasters, colored by whether the
+   prediction was right
+
+Nominatim allows about one request per second, so the results are saved to a CSV and
+reused on later knits.
+
+```{r clean-locations}
+junk_locations <- c("worldwide", "world", "earth", "planet earth", "everywhere",
+                    "global", "here", "home", "nowhere", "internet", "online",
+                    "somewhere", "the world", "in your heart", "your mind")
+
+flagged <- test_results |>
+  filter(pred == 1) |>
+  mutate(location_clean = location |>
+           iconv(from = "UTF-8", to = "ASCII", sub = "") |>
+           str_squish() |>
+           str_to_lower()) |>
+  filter(!is.na(location_clean),
+         nchar(location_clean) >= 3,
+         str_detect(location_clean, "[a-z]"),
+         !location_clean %in% junk_locations)
+
+cat(nrow(filter(test_results, pred == 1)), "tweets flagged as disasters;",
+    nrow(flagged), "have a usable location;",
+    n_distinct(flagged$location_clean), "unique location strings\n")
+```
+
+```{r geocode}
+geo_cache <- "geocoded_locations.csv"
+
+if (file.exists(geo_cache)) {
+  geo <- read_csv(geo_cache, show_col_types = FALSE)
+} else {
+  geo <- flagged |>
+    distinct(location_clean) |>
+    geocode(address = location_clean, method = "osm", lat = lat, long = lon)
+  write_csv(geo, geo_cache)
+}
+
+flagged_geo <- flagged |>
+  left_join(geo, by = "location_clean") |>
+  filter(!is.na(lat), !is.na(lon)) |>
+  mutate(outcome = if_else(target == 1, "Correct: real disaster", "False alarm"))
+
+cat("Geocoded:", nrow(flagged_geo), "of", nrow(flagged), "tweets with a usable location (",
+    scales::percent(nrow(flagged_geo) / nrow(flagged), accuracy = 1), ")\n")
+```
+
+```{r map, fig.height = 6.5}
+# Jitter once so every layer uses the same positions
+set.seed(607)
+map_df <- flagged_geo |>
+  mutate(
+    lon_j = jitter(lon, amount = 0.05),
+    lat_j = jitter(lat, amount = 0.05),
+    popup = paste0(
+      "<b>", htmltools::htmlEscape(location), "</b><br>",
+      "<span style='color:", if_else(outcome == "False alarm", "#2166AC", "#B2182B"),
+      ";font-weight:600'>", outcome, "</span>",
+      "<hr style='margin:4px 0'>",
+      "<span style='font-size:12px'>", htmltools::htmlEscape(text), "</span>"
+    )
+  )
+
+correct     <- filter(map_df, outcome == "Correct: real disaster")
+false_alarm <- filter(map_df, outcome == "False alarm")
+
+pal <- colorFactor(c("#B2182B", "#2166AC"),
+                   levels = c("Correct: real disaster", "False alarm"))
+
+# Bounding box for the initial view and the reset button
+bb <- c(min(map_df$lon_j), min(map_df$lat_j), max(map_df$lon_j), max(map_df$lat_j))
+
+map_title <- htmltools::tags$div(
+  style = "background:rgba(255,255,255,0.92);padding:6px 10px;border-radius:4px;
+           font:600 14px/1.3 sans-serif;box-shadow:0 1px 4px rgba(0,0,0,0.3);",
+  "Test-set tweets flagged as disasters",
+  htmltools::tags$br(),
+  htmltools::tags$span(style = "font-weight:400;font-size:12px;",
+                       paste0(nrow(map_df), " geocoded tweets · ",
+                              nrow(correct), " correct, ",
+                              nrow(false_alarm), " false alarms"))
+)
+
+leaflet(map_df, options = leafletOptions(minZoom = 2, worldCopyJump = TRUE)) |>
+  # Base maps (none of these need an API key)
+  addProviderTiles(providers$Esri.WorldGrayCanvas, group = "Light gray") |>
+  addProviderTiles(providers$OpenStreetMap.Mapnik, group = "Streets") |>
+  addProviderTiles(providers$Esri.WorldImagery,    group = "Satellite") |>
+
+  # Project layers
+  addCircleMarkers(data = correct, lng = ~ lon_j, lat = ~ lat_j,
+                   radius = 6, color = "white", weight = 1,
+                   fillColor = "#B2182B", fillOpacity = 0.85,
+                   popup = ~ popup, label = ~ location,
+                   group = "Correct: real disaster") |>
+  addCircleMarkers(data = false_alarm, lng = ~ lon_j, lat = ~ lat_j,
+                   radius = 6, color = "white", weight = 1,
+                   fillColor = "#2166AC", fillOpacity = 0.85,
+                   popup = ~ popup, label = ~ location,
+                   group = "False alarm") |>
+  addHeatmap(data = map_df, lng = ~ lon_j, lat = ~ lat_j,
+             radius = 18, blur = 25, max = 1,
+             group = "Density (heatmap)") |>
+  addMarkers(data = map_df, lng = ~ lon_j, lat = ~ lat_j, popup = ~ popup,
+             clusterOptions = markerClusterOptions(),
+             group = "Clusters") |>
+
+  # Map furniture
+  addControl(map_title, position = "topright") |>
+  addLayersControl(
+    baseGroups    = c("Light gray", "Streets", "Satellite"),
+    overlayGroups = c("Correct: real disaster", "False alarm",
+                      "Density (heatmap)", "Clusters"),
+    options = layersControlOptions(collapsed = FALSE)
+  ) |>
+  hideGroup(c("Density (heatmap)", "Clusters")) |>
+  addLegend(position = "bottomright", pal = pal, values = ~ outcome,
+            title = "Tweets flagged as disasters", opacity = 0.9) |>
+  addScaleBar(position = "bottomleft") |>
+  addMiniMap(tiles = providers$Esri.WorldGrayCanvas,
+             toggleDisplay = TRUE, minimized = TRUE) |>
+  addFullscreenControl() |>
+  addEasyButton(easyButton(
+    icon = "fa-globe", title = "Reset view",
+    onClick = JS(sprintf(
+      "function(btn, map){ map.fitBounds([[%f,%f],[%f,%f]]); }",
+      bb[2], bb[1], bb[4], bb[3]))
+  )) |>
+  fitBounds(bb[1], bb[2], bb[3], bb[4])
+```
+
+**How to read the map.** Red points are tweets the model flagged that really were
+about a disaster; blue points are false alarms. Click a point to read the tweet, or
+hover to see its location. The panel at the top right switches the base map (light
+gray, streets or satellite) and turns the project layers on and off: the **heatmap**
+shows where flagged tweets concentrate, and **clusters** group nearby tweets with a
+count. Use the globe button to reset the view and the bottom-left box to open an
+overview minimap. I added a small jitter so tweets from the same city don't sit
+exactly on top of each other.
+
+```{r top-places}
+flagged_geo |>
+  count(location_clean, outcome) |>
+  pivot_wider(names_from = outcome, values_from = n, values_fill = 0) |>
+  mutate(total = rowSums(across(where(is.numeric)))) |>
+  arrange(desc(total)) |>
+  slice_head(n = 10) |>
+  knitr::kable(caption = "Most common locations among flagged tweets")
+```
+
+**GIS caveats**
+
+* The location is the **user's profile location**, not where the event happened.
+  Someone in London can tweet about a wildfire in California.
+* Many profiles have no location or a joke location, so the map shows only part of
+  the flagged tweets.
+* Geocoders guess. "Paris" may become Paris, France when the user meant Paris, Texas.
+  Vague strings like "USA" are placed at the country's center point.
+
+For real crisis mapping you would use GPS-tagged tweets or extract the place names
+mentioned *inside* the tweet text (called **geoparsing**). That would be a natural
+next step for this project.
+
+# 11. Conclusion
+
+* Both models clearly beat the baseline of always predicting "not disaster", so the
+  words in a tweet do carry real signal about whether it describes a disaster.
+* **`r best_name`** had the best F1 score on the held-out test set
+  (F1 = `r round(max(results$f1[results$model != "Baseline (always 'not disaster')"]), 3)`).
+* Most of the remaining errors come from **context**: disaster words used as
+  metaphors, and real events described in plain words. A bag-of-words model can't
+  tell these apart.
+* The map shows that the predictions can be placed in space, but the self-reported
+  profile locations limit how far we can trust the map.
+
+**Ideas to improve the model:** use bigrams ("forest fire", "on fire"), TF-IDF
+weighting, the `keyword` column as an extra feature, or a model that reads context
+(for example word embeddings or a transformer).
+
+# References
+
+* Kaggle. *Natural Language Processing with Disaster Tweets.*
+  <https://www.kaggle.com/competitions/nlp-getting-started>
+* Public copy of the Kaggle training file on Hugging Face:
+  <https://huggingface.co/datasets/VuduVations/disaster_tweets>
+* Feinerer, I. & Hornik, K. `tm`: Text Mining Package.
+* Meyer, D. et al. `e1071`: Misc Functions of the Department of Statistics, TU Wien (Naive Bayes).
+* Friedman, J., Hastie, T. & Tibshirani, R. (2010). Regularization Paths for Generalized
+  Linear Models via Coordinate Descent. *Journal of Statistical Software*, 33(1).
+* Cambon, J. et al. (2021). `tidygeocoder`: An R package for geocoding.
+  *Journal of Open Source Software*, 6(65).
+* OpenStreetMap contributors, Nominatim geocoding service and Streets base map.
+* Esri. World Gray Canvas and World Imagery base maps (via `leaflet` provider tiles).
+* Cheng, J., Karambelkar, B. & Xie, Y. `leaflet`: Create Interactive Web Maps with the
+  JavaScript 'Leaflet' Library. Karambelkar, B. & Schloerke, B. `leaflet.extras`.
+* Silge, J. & Robinson, D. (2017). *Text Mining with R.* O'Reilly.
